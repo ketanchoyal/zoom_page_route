@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart' show MaterialRouteTransitionMixin, Theme;
 import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart' show Ticker, TickerCallback;
 
 import 'zoom_geometry.dart';
 import 'zoom_source.dart';
@@ -98,6 +99,21 @@ class ZoomPageRoute<T> extends PageRoute<T> {
 
   @override
   Duration get transitionDuration => const Duration(milliseconds: 500);
+
+  /// The route's animation runs on a clock that never moves more than a
+  /// frame's worth between two frames ([_SteadyVsync]). Its springs are
+  /// timed by the clock, so a long frame (the page under it painting again
+  /// on a pop, on a large screen or a slow device) would otherwise use up
+  /// the whole transition at once, and the page would vanish in one frame
+  /// instead of zooming back. As UIKit's, a stall costs one frame of the
+  /// motion, not the motion.
+  @override
+  AnimationController createAnimationController() => AnimationController(
+    duration: transitionDuration,
+    reverseDuration: reverseTransitionDuration,
+    debugLabel: debugLabel,
+    vsync: _SteadyVsync(navigator!),
+  );
 
   @override
   Simulation? createSimulation({required bool forward}) {
@@ -496,16 +512,18 @@ class _ZoomPresenterState extends State<_ZoomPresenter> with SingleTickerProvide
   void _springBack() {
     _cancelController.value = 1;
     _cancelController.addListener(_onCancelTick);
-    _cancelController.animateWith(SpringSimulation(_spec.closeSpring, 1, 0, 0, snapToEnd: true)).whenCompleteOrCancel(() {
-      _cancelController.removeListener(_onCancelTick);
-      _route._dismissProgress.value = 0;
-      if (!mounted) return;
-      setState(() {
-        _dragAxis = null;
-        _drag = Offset.zero;
-        _backStart = _backNow = null;
-      });
-    });
+    _cancelController.animateWith(SpringSimulation(_spec.closeSpring, 1, 0, 0, snapToEnd: true)).whenCompleteOrCancel(
+      () {
+        _cancelController.removeListener(_onCancelTick);
+        _route._dismissProgress.value = 0;
+        if (!mounted) return;
+        setState(() {
+          _dragAxis = null;
+          _drag = Offset.zero;
+          _backStart = _backNow = null;
+        });
+      },
+    );
   }
 
   void _onCancelTick() => _route._dismissProgress.value = _dragFraction;
@@ -600,7 +618,8 @@ class _ZoomPresenterState extends State<_ZoomPresenter> with SingleTickerProvide
               // fades part-way under the returning source copy.
               pageOpacity = closing
                   ? (ZoomNative.contentCloseEndOpacity +
-                            (1 - ZoomNative.contentCloseEndOpacity) * math.pow(progress, ZoomNative.contentCloseFadePower)) *
+                            (1 - ZoomNative.contentCloseEndOpacity) *
+                                math.pow(progress, ZoomNative.contentCloseFadePower)) *
                         (progress / ZoomNative.contentCloseFadeOutEnd).clamp(0.0, 1.0)
                   : 1.0;
             } else if (sourceless) {
@@ -846,3 +865,32 @@ class _EdgeDismissDragRecognizer extends _DismissDragRecognizer {
   _EdgeDismissDragRecognizer({super.debugOwner}) : super(axis: Axis.horizontal);
 }
 
+/// Tickers of [vsync] whose elapsed time moves at most [maxStep] from one
+/// tick to the next, so an animation driven by them loses no more than a
+/// frame's worth of its motion to a long frame. Frames at 30 Hz and faster
+/// are untouched.
+class _SteadyVsync implements TickerProvider {
+  const _SteadyVsync(this.vsync);
+
+  final TickerProvider vsync;
+
+  /// The most a tick moves the time: a 30 Hz frame and a little.
+  static const maxStep = Duration(milliseconds: 34);
+
+  @override
+  Ticker createTicker(TickerCallback onTick) {
+    var raw = Duration.zero;
+    var steady = Duration.zero;
+    return vsync.createTicker((elapsed) {
+      // A ticker that starts again counts from zero again.
+      if (elapsed < raw) {
+        raw = Duration.zero;
+        steady = Duration.zero;
+      }
+      final step = elapsed - raw;
+      raw = elapsed;
+      steady += step > maxStep ? maxStep : step;
+      onTick(steady);
+    });
+  }
+}

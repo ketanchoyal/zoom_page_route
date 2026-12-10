@@ -28,7 +28,11 @@ void main() {
     );
     await tester.tap(find.text('open'));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 120));
+    // 120 ms into the open, frame by frame: the route's clock takes one long
+    // frame as one frame's worth.
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 15));
+    }
   }
 
   // The dim: a black box, no other ColoredBox in these trees is black.
